@@ -3,10 +3,16 @@ from datetime import timezone
 
 import jwt
 import requests
+import socket
+from urllib.parse import urlparse
+
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import login
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.forms import UserCreationForm
+from django.core.exceptions import ValidationError
+from django.core.validators import URLValidator
 from django.db import connection
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -18,6 +24,10 @@ from .models import Archive
 
 
 def register(request):
+
+    if request.user.is_authenticated:
+        return redirect("dashboard")
+
     if request.method == "POST":
         form = UserCreationForm(request.POST)
         if form.is_valid():
@@ -37,8 +47,8 @@ def dashboard(request):
 
 @login_required
 def generate_token(request):
-    SECRET = "do_not_share_this"
-
+    secret = settings.JWT_SECRET_KEY
+    
     payload = {
         "user_id": request.user.id,
         "username": request.user.username,
@@ -46,7 +56,7 @@ def generate_token(request):
     }
 
     # jwt.encode returns a string in PyJWT >= 2.0.0
-    token = jwt.encode(payload, SECRET, algorithm="HS256")
+    token = jwt.encode(payload, secret, algorithm="HS256")
 
     return JsonResponse(
         {"token": token, "note": "This token was signed with a hardcoded secret!"}
@@ -58,14 +68,46 @@ def archive_list(request):
     archives = Archive.objects.filter(user=request.user).order_by("-created_at")
     return render(request, "archiver/archive_list.html", {"archives": archives})
 
+# Define internal/private IP prefixes to block
+FORBIDDEN_PREFIXES = ('127.', '10.', '172.16.', '192.168.', '169.254.', '0.')
+
+def is_safe_destination(url):
+        """
+        Validates that the URL is public-facing and uses safe protocols.
+        """
+        # 1. Basic format validation
+        validate = URLValidator(schemes=['http', 'https'])
+        try:
+            validate(url)
+        except ValidationError:
+            return False
+
+        parsed_url = urlparse(url)
+        hostname = parsed_url.hostname
+
+        # 2. Prevent DNS Rebinding / Internal IP access
+        try:
+            # Resolve hostname to IP to check against private ranges
+            ip_address = socket.gethostbyname(hostname)
+            
+            if any(ip_address.startswith(p) for p in FORBIDDEN_PREFIXES):
+                return False
+        except (socket.gaierror, AttributeError):
+            return False
+
+        return True
+
 
 @login_required
 def add_archive(request):
     if request.method == "POST":
         url = request.POST.get("url")
         notes = request.POST.get("notes")
+        
+        if not is_safe_destination(url):
+            messages.error(request, f"Failed to archive URL: URL is not valid.")
 
-        if url:
+        if url and is_safe_destination(url):
             try:
                 response = requests.get(url, timeout=10)
                 title = "No Title Found"
@@ -131,11 +173,13 @@ def search_archives(request):
     results = []
 
     if query:
-        sql = f"SELECT archiver_archive.*, auth_user.username FROM archiver_archive JOIN auth_user ON archiver_archive.user_id = auth_user.id WHERE archiver_archive.user_id = {request.user.id} AND title LIKE '%{query}%'"
+        sql = """SELECT archiver_archive.*, auth_user.username FROM archiver_archive 
+                 JOIN auth_user ON archiver_archive.user_id = auth_user.id 
+                 WHERE archiver_archive.user_id = %s AND title LIKE %s"""
 
         try:
             with connection.cursor() as cursor:
-                cursor.execute(sql)
+                cursor.execute(sql, [request.user.id, f"%{query}%"])
                 columns = [col[0] for col in cursor.description]
                 results = [dict(zip(columns, row)) for row in cursor.fetchall()]
         except Exception as e:
